@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-Time Eye Tracking</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+
+    <style>
+        body { font-family: 'Segoe UI', sans-serif; margin: 0; background: #333; overflow: hidden; }
+
+        /* --- UI LAYER --- */
+        .grid-container {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 20px;
+            padding: 40px;
+            height: 100vh;
+            box-sizing: border-box;
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+
+        .card {
+            background: #f0f0f0;
+            border-radius: 15px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 2rem;
+            font-weight: bold;
+            color: #555;
+            transition: all 0.2s ease;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+        }
+        .card.active {
+            background: #2196F3;
+            color: white;
+            transform: scale(1.05);
+            box-shadow: 0 0 20px rgba(33, 150, 243, 0.6);
+        }
+
+        /* --- TRACKER OVERLAYS --- */
+        #cursor {
+            position: fixed;
+            width: 20px; height: 20px;
+            background: #FF0055;
+            border-radius: 50%;
+            z-index: 999;
+            pointer-events: none;
+            transition: left 0.1s ease-out, top 0.1s ease-out;
+            box-shadow: 0 0 10px #FF0055;
+            display: none; /* Hidden until calibration starts */
+        }
+
+        #calib-dot {
+            position: fixed;
+            width: 30px; height: 30px;
+            background: yellow;
+            border-radius: 50%;
+            z-index: 1000;
+            display: none;
+        }
+
+        /* --- CAMERA & DEBUGGER --- */
+        #camera-wrapper {
+            position: fixed;
+            bottom: 20px; right: 20px;
+            width: 320px; height: 240px;
+            background: #000;
+            border-radius: 10px;
+            overflow: hidden;
+            border: 3px solid #555;
+            z-index: 2000;
+        }
+        
+        #input_video {
+            width: 100%; height: 100%;
+            transform: scaleX(-1); /* Mirror the webcam */
+            object-fit: cover;
+        }
+
+        /* The Box that follows your eye */
+        #eye-tracker-box {
+            position: absolute;
+            top: 50%; left: 50%;
+            width: 0px; height: 0px;
+            border: 2px solid lime;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+            transition: all 0.05s linear;
+        }
+
+        /* The Iris Point */
+        #iris-point {
+            position: absolute;
+            width: 4px; height: 4px;
+            background: red;
+            border-radius: 50%;
+            top: 50%; left: 50%;
+        }
+
+        /* Controls */
+        #control-panel {
+            position: fixed;
+            top: 20px; left: 50%;
+            transform: translateX(-50%);
+            background: rgba(255,255,255,0.9);
+            padding: 15px 30px;
+            border-radius: 50px;
+            text-align: center;
+            z-index: 3000;
+            display: flex;
+            gap: 20px;
+            align-items: center;
+        }
+        button {
+            padding: 10px 20px;
+            background: #333;
+            color: white;
+            border: none;
+            border-radius: 20px;
+            cursor: pointer;
+            font-weight: bold;
+        }
+        button:hover { background: #555; }
+        button:disabled { background: #ccc; cursor: not-allowed; }
+
+    </style>
+</head>
+<body>
+
+    <div id="camera-wrapper">
+        <video id="input_video" autoplay playsinline></video>
+        <div id="eye-tracker-box"><div id="iris-point"></div></div>
+    </div>
+
+    <div id="cursor"></div>
+    <div id="calib-dot"></div>
+
+    <div id="control-panel">
+        <span id="status-msg">Loading AI...</span>
+        <button id="btn-action" onclick="startCalibration()" disabled>Start Calibration</button>
+    </div>
+
+    <div class="grid-container">
+        <div class="card">1</div> <div class="card">2</div> <div class="card">3</div>
+        <div class="card">4</div> <div class="card">5</div> <div class="card">6</div>
+        <div class="card">7</div> <div class="card">8</div> <div class="card">9</div>
+    </div>
+
+<script>
+    // --- Config ---
+    const VERTICAL_SENSITIVITY = 3.0; // Boost vertical movement
+    const SMOOTHING = 0.85; // 0.0 = jittery/fast, 0.9 = smooth/slow
+
+    // --- Elements ---
+    const videoElement = document.getElementById('input_video');
+    const trackerBox = document.getElementById('eye-tracker-box');
+    const cursor = document.getElementById('cursor');
+    const calibDot = document.getElementById('calib-dot');
+    const statusMsg = document.getElementById('status-msg');
+    const btn = document.getElementById('btn-action');
+
+    // --- State ---
+    let isCalibrating = false;
+    let isTracking = false;
+    let curX = window.innerWidth / 2;
+    let curY = window.innerHeight / 2;
+
+    // Eye Data
+    let rawX = 0, rawY = 0;
+    
+    // Calibration Data
+    let calibPoints = [];
+    let xModel = {m: 1, c: 0};
+    let yModel = {m: 1, c: 0};
+
+    // --- MediaPipe Setup ---
+    const faceMesh = new FaceMesh({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+    faceMesh.setOptions({
+        maxNumFaces: 1,
+        refineLandmarks: true,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+
+    faceMesh.onResults(onResults);
+
+    const camera = new Camera(videoElement, {
+        onFrame: async () => await faceMesh.send({image: videoElement}),
+        width: 640, height: 480
+    });
+    camera.start();
+
+    // --- The Core Loop ---
+    function onResults(results) {
+        if (!results.multiFaceLandmarks || results.multiFaceLandmarks.length === 0) {
+            trackerBox.style.borderColor = "red"; // Lost tracking
+            return;
+        }
+
+        // Enable button once face is found
+        if(btn.disabled) {
+            btn.disabled = false;
+            statusMsg.innerText = "Face Found. Ready.";
+            trackerBox.style.display = "block";
+        }
+
+        const landmarks = results.multiFaceLandmarks[0];
+
+        // -----------------------------------------------------------
+        // 1. VISUALIZATION (Draw box on video)
+        // -----------------------------------------------------------
+        // Using Left Eye (Indices: 33=inner, 133=outer, 159=top, 145=bottom)
+        const top = landmarks[159];
+        const bottom = landmarks[145];
+        const inner = landmarks[33];
+        const outer = landmarks[133];
+        const iris = landmarks[468]; // Iris Center
+
+        // Calculate Bounding Box on Video (0.0 - 1.0)
+        // Note: Video is mirrored! So x becomes (1 - x) for display
+        const boxL = 1 - outer.x; // Outer corner is visually Left on mirrored video
+        const boxR = 1 - inner.x; 
+        const boxT = top.y;
+        const boxB = bottom.y;
+
+        // Convert to Pixels for the small video window (320x240)
+        const vidW = 320; 
+        const vidH = 240;
+
+        trackerBox.style.left = (boxL * vidW) + "px";
+        trackerBox.style.top = (boxT * vidH) + "px";
+        trackerBox.style.width = ((boxR - boxL) * vidW) + "px";
+        trackerBox.style.height = ((boxB - boxT) * vidH) + "px";
+        trackerBox.style.borderColor = "lime"; // Tracking OK
+
+        // -----------------------------------------------------------
+        // 2. LOGIC (Calculate Gaze)
+        // -----------------------------------------------------------
+        
+        // Calculate Gaze relative to eye corners (stable)
+        const eyeWidth = Math.abs(outer.x - inner.x);
+        const midX = (inner.x + outer.x) / 2;
+        const midY = (inner.y + outer.y) / 2; // Fixed anchor
+
+        let relX = (iris.x - midX) / eyeWidth;
+        let relY = (iris.y - midY) / eyeWidth; // Normalize by width (more stable than height)
+        
+        relY *= VERTICAL_SENSITIVITY; // Boost vertical
+
+        rawX = 0.5 + relX;
+        rawY = 0.5 + relY;
+
+        if(isTracking) {
+            updateCursor();
+        }
+    }
+
+    // --- Calibration Sequence ---
+    async function startCalibration() {
+        isCalibrating = true;
+        isTracking = false;
+        calibPoints = [];
+        
+        btn.disabled = true;
+        statusMsg.innerText = "Look at the Yellow Dot";
+        cursor.style.display = 'none';
+
+        // 9-Point Grid
+        const points = [
+            {x:10,y:10}, {x:50,y:10}, {x:90,y:10},
+            {x:10,y:50}, {x:50,y:50}, {x:90,y:50},
+            {x:10,y:90}, {x:50,y:90}, {x:90,y:90}
+        ];
+
+        for(let p of points) {
+            calibDot.style.display = 'block';
+            calibDot.style.left = p.x + "%";
+            calibDot.style.top = p.y + "%";
+
+            // Wait for eye to move (1s)
+            await new Promise(r => setTimeout(r, 1000));
+
+            // Collect Data (0.5s)
+            let samples = [];
+            for(let i=0; i<10; i++) {
+                samples.push({x: rawX, y: rawY});
+                await new Promise(r => setTimeout(r, 50));
+            }
+            
+            // Average
+            let avgX = samples.reduce((a,b)=>a+b.x,0) / samples.length;
+            let avgY = samples.reduce((a,b)=>a+b.y,0) / samples.length;
+
+            calibPoints.push({ex: avgX, ey: avgY, sx: p.x, sy: p.y});
+        }
+
+        calibDot.style.display = 'none';
+        trainRegression();
+        
+        isCalibrating = false;
+        isTracking = true;
+        cursor.style.display = 'block';
+        statusMsg.innerText = "Tracking Active";
+        btn.disabled = false;
+        btn.innerText = "Recalibrate";
+    }
+
+    // --- Regression (Map Eye -> Screen) ---
+    function trainRegression() {
+        const solve = (inputs, outputs) => {
+            const n = inputs.length;
+            let sx=0, sy=0, sxy=0, sxx=0;
+            for(let i=0; i<n; i++) {
+                sx+=inputs[i]; sy+=outputs[i];
+                sxy+=inputs[i]*outputs[i]; sxx+=inputs[i]*inputs[i];
+            }
+            const m = (n*sxy - sx*sy)/(n*sxx - sx*sx);
+            return {m: m, c: (sy - m*sx)/n};
+        };
+
+        xModel = solve(calibPoints.map(p=>p.ex), calibPoints.map(p=>p.sx));
+        yModel = solve(calibPoints.map(p=>p.ey), calibPoints.map(p=>p.sy));
+    }
+
+    // --- Cursor Update ---
+    function updateCursor() {
+        // Predict
+        const targetXPercent = xModel.m * rawX + xModel.c;
+        const targetYPercent = yModel.m * rawY + yModel.c;
+
+        // To Pixels
+        const tx = (targetXPercent/100) * window.innerWidth;
+        const ty = (targetYPercent/100) * window.innerHeight;
+
+        // Smooth
+        curX = curX*SMOOTHING + tx*(1-SMOOTHING);
+        curY = curY*SMOOTHING + ty*(1-SMOOTHING);
+
+        cursor.style.left = curX + "px";
+        cursor.style.top = curY + "px";
+
+        // Collision Check
+        document.querySelectorAll('.card').forEach(card => {
+            const rect = card.getBoundingClientRect();
+            if(curX > rect.left && curX < rect.right && curY > rect.top && curY < rect.bottom) {
+                card.classList.add('active');
+            } else {
+                card.classList.remove('active');
+            }
+        });
+    }
+</script>
+</body>
+</html>
